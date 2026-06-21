@@ -33,6 +33,14 @@ public class AnomalyDetector {
 			return processLine(values);
     }
 
+    public List<String> run(double[] values) {
+            if (pointBuffer == null) {
+                prepareAlgorithm(values.length);
+            }
+
+            return processLine(values);
+    }
+
     protected void prepareAlgorithm(int dimensions) {
         pointBuffer = new double[dimensions];
         shingleBuilder = new ShingleBuilder(dimensions, Integer.parseInt(parameter.get("RcfShingleSize", "1")),
@@ -69,6 +77,27 @@ public class AnomalyDetector {
         }
 
 		return result;
+    }
+
+    protected List<String> processLine(double[] values) {
+        if (values.length != pointBuffer.length) {
+            throw new IllegalArgumentException(
+                    String.format("Wrong number of values. Exected %d but found %d.",
+                            pointBuffer.length, values.length));
+        }
+
+        System.arraycopy(values, 0, pointBuffer, 0, values.length);
+        shingleBuilder.addPoint(pointBuffer);
+
+        List<String> result;
+        if (shingleBuilder.isFull()) {
+            shingleBuilder.getShingle(shingleBuffer);
+            result = algorithm.getResultValues(shingleBuffer);
+        } else {
+            result = algorithm.getEmptyResultValue();
+        }
+
+        return result;
     }
 
    

@@ -17,40 +17,71 @@ import org.apache.flink.configuration.Configuration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Type;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.Set;
 
 @SuppressWarnings("serial")
 public class AnomalyJsonToTimestreamPayloadFn extends RichMapFunction<String, List<TimestreamPoint>> {
 	protected final ParameterTool parameter;
 	private final Logger logger = LoggerFactory.getLogger(getClass());
-	
+
+	private static final Gson GSON = new Gson();
+	private static final Type MAP_TYPE = new TypeToken<HashMap<String, JsonElement>>() {}.getType();
+
 	public AnomalyJsonToTimestreamPayloadFn(ParameterTool parameter) {
     	this.parameter = parameter;
     }
 
-	// create new instance of StreamingJob for running our Forest
 	StreamingJob overallAnomalyRunner1;
 	StreamingJob overallAnomalyRunner2;
 	StreamingJob overallAnomalyRunner3;
-	
-	// use `open`method as RCF initialization
+
+	private EnumMap<measureTypes, Set<String>> groupSets;
+	private HashMap<String, Object> parsedMap;
+	private HashMap<String, String> analyzedMeasures1;
+	private HashMap<String, String> analyzedMeasures2;
+	private HashMap<String, String> analyzedMeasures3;
+	private HashMap<String, String> timestreamMeasures;
+	private double[] measureDoubleValues1;
+	private double[] measureDoubleValues2;
+	private double[] measureDoubleValues3;
+	private ArrayList<TimestreamPoint> resultBuffer;
+	private HashMap<String, String> sharedDimensions;
+
 	@Override
 	public void open(Configuration parameters) throws Exception {
 		overallAnomalyRunner1 = new StreamingJob(parameter);
 		overallAnomalyRunner2 = new StreamingJob(parameter);
 		overallAnomalyRunner3 = new StreamingJob(parameter);
+
+		groupSets = new EnumMap<>(measureTypes.class);
+		for (measureTypes mt : measureTypes.values()) {
+			groupSets.put(mt, new HashSet<>(tepMeasureVariables(mt)));
+		}
+
+		parsedMap = new HashMap<>();
+		analyzedMeasures1 = new HashMap<>();
+		analyzedMeasures2 = new HashMap<>();
+		analyzedMeasures3 = new HashMap<>();
+		timestreamMeasures = new HashMap<>();
+		resultBuffer = new ArrayList<>();
+		sharedDimensions = new HashMap<>(2);
+		sharedDimensions.put("factory", "test-factory-1");
+
 		super.open(parameters);
 	}
 
 	private static enum measureTypes {
-		CONTINUOUS, 
-		SAMPLED_REACTOR_FEED_STREAM6, 
-		SAMPLED_PURGE_GAS_ANALYSIS_STREAM9, 
+		CONTINUOUS,
+		SAMPLED_REACTOR_FEED_STREAM6,
+		SAMPLED_PURGE_GAS_ANALYSIS_STREAM9,
 		SAMPLED_PRODUCT_ANALYSIS_STREAM11,
 		CONTINUOUS_REACTOR_FEED_STREAM6,
 		CONTINUOUS_PURGE_GAS_STREAM9,
@@ -59,26 +90,6 @@ public class AnomalyJsonToTimestreamPayloadFn extends RichMapFunction<String, Li
 	}
 
 	public static ArrayList<String> tepMeasureVariables(measureTypes val) {
-		
-		//		# Continuous process measurerments XMEAS 1-22
-		//						sampling frequency: 3min
-			
-		//		# Sampled Process Measurements
-		//				*-->Reactor Feed Analysis (Stream 6) XMEAS 23-28
-		//						Sampling Frequency = 0.1 hr (6min)
-		//						Dead Time = 0.1 hr
-		//						Units in Mol %
-						
-		//				*-->Purge Gas Analysis (Stream 9) XMEAS 29-36
-		//						Sampling Frequency = 0.1 hr (6min)
-		//						Dead Time = 0.1 hr
-		//						Units in Mol %
-						
-		//				*--> Product Analysis (Stream 11) XMEAS 37-41
-		//						Sampling Frequency = 0.25 hr (15min)
-		//						Dead Time = 0.25 hr
-		//						Units in Mol %
-
 		ArrayList<String> cont_process_measurements = new ArrayList<String>();
 		ArrayList<String> reactor_feed_analysis_stream6 = new ArrayList<String>();
 		ArrayList<String> purge_gas_analysis_stream9 = new ArrayList<String>();
@@ -122,106 +133,83 @@ public class AnomalyJsonToTimestreamPayloadFn extends RichMapFunction<String, Li
 		}
 		return null;
 	}
-	
-	/*
-	 * use `map`for 
-	 * a) create an overall anomaly value using all double measurement values 
-	 * b) to transform and again `map` the json to create single TimeStream Records
-	 */
+
+	private void fillDoubleArray(Map<String, String> source, double[] target) {
+		int i = 0;
+		for (String value : source.values()) {
+			target[i++] = Double.parseDouble(value);
+		}
+	}
+
+	private double[] ensureArray(double[] arr, int size) {
+		if (arr == null || arr.length != size) {
+			return new double[size];
+		}
+		return arr;
+	}
+
 	@Override
 	public List<TimestreamPoint> map(String jsonString) {
-			HashMap<String, Object> map = new Gson().fromJson(jsonString,
-					new TypeToken<HashMap<String, JsonElement>>() {
-					}.getType());
-			TimestreamPoint container = new TimestreamPoint();
-			Map<String, String> analyzedMeasures1 = new HashMap<>(map.size());
-			Map<String, String> analyzedMeasures2 = new HashMap<>(map.size());
-			Map<String, String> analyzedMeasures3 = new HashMap<>(map.size());
-			Map<String, String> timestreamMeasures = new HashMap<>(map.size());
-			
-			ArrayList<String> group1 = tepMeasureVariables(measureTypes.CONTINUOUS_REACTOR_FEED_STREAM6);
-			ArrayList<String> group2 = tepMeasureVariables(measureTypes.CONTINUOUS_PURGE_GAS_STREAM9);
-			ArrayList<String> group3 = tepMeasureVariables(measureTypes.CONTINUOUS_PRODUCT_ANALYSIS_STREAM11);
+			parsedMap.clear();
+			@SuppressWarnings("unchecked")
+			HashMap<String, Object> deserialized = (HashMap<String, Object>) GSON.fromJson(jsonString, MAP_TYPE);
+			parsedMap.putAll(deserialized);
 
-			
-			for (Map.Entry<String, Object> entry : map.entrySet()) {
+			analyzedMeasures1.clear();
+			analyzedMeasures2.clear();
+			analyzedMeasures3.clear();
+			timestreamMeasures.clear();
+
+			Set<String> group1 = groupSets.get(measureTypes.CONTINUOUS_REACTOR_FEED_STREAM6);
+			Set<String> group2 = groupSets.get(measureTypes.CONTINUOUS_PURGE_GAS_STREAM9);
+			Set<String> group3 = groupSets.get(measureTypes.CONTINUOUS_PRODUCT_ANALYSIS_STREAM11);
+
+			for (Map.Entry<String, Object> entry : parsedMap.entrySet()) {
 				String key = entry.getKey();
 				String value = entry.getValue().toString();
-				if(group1.contains(key)) {
+				if (group1.contains(key)) {
 					analyzedMeasures1.put(key, value);
-					}
-				if(group2.contains(key)) {
+				} else if (group2.contains(key)) {
 					analyzedMeasures2.put(key, value);
-					}
-				if(group3.contains(key)) {
+				} else if (group3.contains(key)) {
 					analyzedMeasures3.put(key, value);
-					}
-				else {
+				} else {
 					timestreamMeasures.put(key, value);
 				}
-				}
-			
-			container.setTime(Instant.now().toEpochMilli());
-			container.setTimeUnit("MILLISECONDS");
-			container.addDimension("factory", "test-factory-1");
-			
-			
-			// #########
-			// all analyzed measures to Double[]
-			Double[] measureDoubleValues1 = new Double[analyzedMeasures1.size()];
-			int i=0;
-			for (Map.Entry<String, String> entry : analyzedMeasures1.entrySet()) {
-				Double val = Double.parseDouble(entry.getValue());
-				measureDoubleValues1[i]=val;
-				i++;
 			}
-			List<String> anomalyScore1 = overallAnomalyRunner1.run(measureDoubleValues1);
-			//logger.info("anomaly "+measureTypes.SAMPLED_REACTOR_FEED_STREAM6+ anomalyScore1.toString());
-			timestreamMeasures.put("anomaly_score_stream6", anomalyScore1.get(0));
-			
-			// merge the two measurements hashmaps before creating TimestreamPoints to include all analyzed values
-			timestreamMeasures.putAll(analyzedMeasures1);
-			
-			//#######
-			
-			// #########
-			// all analyzed measures to Double[]
-			Double[] measureDoubleValues2 = new Double[analyzedMeasures2.size()];
-			i=0;
-			for (Map.Entry<String, String> entry : analyzedMeasures2.entrySet()) {
-				Double val = Double.parseDouble(entry.getValue());
-				measureDoubleValues2[i]=val;
-				i++;
-			}
-			List<String> anomalyScore2 = overallAnomalyRunner2.run(measureDoubleValues2);
-			//logger.info("anomaly "+measureTypes.SAMPLED_PURGE_GAS_ANALYSIS_STREAM9+ anomalyScore2.toString());
-			timestreamMeasures.put("anomaly_score_stream9", anomalyScore2.get(0));
 
-			// merge the two measurements hashmaps before creating TimestreamPoints to include all analyzed values
+			long currentTime = Instant.now().toEpochMilli();
+
+			measureDoubleValues1 = ensureArray(measureDoubleValues1, analyzedMeasures1.size());
+			fillDoubleArray(analyzedMeasures1, measureDoubleValues1);
+			List<String> anomalyScore1 = overallAnomalyRunner1.run(measureDoubleValues1);
+			timestreamMeasures.put("anomaly_score_stream6", anomalyScore1.get(0));
+			timestreamMeasures.putAll(analyzedMeasures1);
+
+			measureDoubleValues2 = ensureArray(measureDoubleValues2, analyzedMeasures2.size());
+			fillDoubleArray(analyzedMeasures2, measureDoubleValues2);
+			List<String> anomalyScore2 = overallAnomalyRunner2.run(measureDoubleValues2);
+			timestreamMeasures.put("anomaly_score_stream9", anomalyScore2.get(0));
 			timestreamMeasures.putAll(analyzedMeasures2);
 
-			//#######
-
-			// #########
-			// all analyzed measures to Double[]
-			Double[] measureDoubleValues3 = new Double[analyzedMeasures3.size()];
-			i=0;
-			for (Map.Entry<String, String> entry : analyzedMeasures3.entrySet()) {
-				Double val = Double.parseDouble(entry.getValue());
-				measureDoubleValues3[i]=val;
-				i++;
-			}
+			measureDoubleValues3 = ensureArray(measureDoubleValues3, analyzedMeasures3.size());
+			fillDoubleArray(analyzedMeasures3, measureDoubleValues3);
 			List<String> anomalyScore3 = overallAnomalyRunner3.run(measureDoubleValues3);
-			//logger.info("anomaly "+measureTypes.SAMPLED_PRODUCT_ANALYSIS_STREAM11+ anomalyScore3.toString());
 			timestreamMeasures.put("anomaly_score_stream_11", anomalyScore3.get(0));
-
-			// merge the two measurements hashmaps before creating TimestreamPoints to include all analyzed values
 			timestreamMeasures.putAll(analyzedMeasures3);
 
-			//#######
-			
-			return timestreamMeasures.entrySet().stream().map(measure -> new TimestreamPoint(container, measure.getKey(),
-					measure.getValue(), MeasureValueType.DOUBLE)).collect(Collectors.toList());
-		
+			resultBuffer.clear();
+			for (Map.Entry<String, String> measure : timestreamMeasures.entrySet()) {
+				TimestreamPoint point = new TimestreamPoint();
+				point.setTime(currentTime);
+				point.setTimeUnit("MILLISECONDS");
+				point.setDimensionsReference(sharedDimensions);
+				point.setMeasureName(measure.getKey());
+				point.setMeasureValue(measure.getValue());
+				point.setMeasureValueType(MeasureValueType.DOUBLE);
+				resultBuffer.add(point);
+			}
+
+			return resultBuffer;
 	}
 }

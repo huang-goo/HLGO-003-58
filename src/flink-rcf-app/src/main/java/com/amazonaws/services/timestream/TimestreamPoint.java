@@ -86,6 +86,10 @@ public class TimestreamPoint {
 		this.dimensions = new HashMap<>(dims);
 	}
 
+	public void setDimensionsReference(Map<String, String> dims) {
+		this.dimensions = dims;
+	}
+
 	public void addDimension(String dimensionName, String dimensionValue) {
 		dimensions.put(dimensionName, dimensionValue);
 	}
